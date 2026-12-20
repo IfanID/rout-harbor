@@ -345,6 +345,14 @@ jobs:
           mkdir -p ~/.android
           echo "${{ secrets.ANDROID_DEBUG_KEYSTORE }}" | base64 -d > ~/.android/debug.keystore
           keytool -list -keystore ~/.android/debug.keystore -storepass android | grep -q androiddebugkey
+          # Alat Android mencari debug.keystore di dalam folder yang ANDROID_PREFS_ROOT
+          # tunjuk. Di runner CI tidak ada yang menunjuk ke ~/.android, jadi berkas di atas
+          # dilewati dan AGP membuat kunci baru di folder lain tiap job. Dua variabel ini
+          # mengarahkan pencarian ke tempat yang sama dengan berkas yang baru ditulis;
+          # ANDROID_SDK_HOME disetel senilai sama supaya AndroidLocation tidak menolak
+          # dua nilai yang berbeda.
+          echo "ANDROID_PREFS_ROOT=$HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_HOME=$HOME" >> "$GITHUB_ENV"
       # ROT <-- kunci debug tetap supaya APK debug CI bisa jadi update
 
       # This job's edition, for the emulator (x86_64), optimised without the release build's
@@ -481,6 +489,14 @@ jobs:
           mkdir -p ~/.android
           echo "${{ secrets.ANDROID_DEBUG_KEYSTORE }}" | base64 -d > ~/.android/debug.keystore
           keytool -list -keystore ~/.android/debug.keystore -storepass android | grep -q androiddebugkey
+          # Alat Android mencari debug.keystore di dalam folder yang ANDROID_PREFS_ROOT
+          # tunjuk. Di runner CI tidak ada yang menunjuk ke ~/.android, jadi berkas di atas
+          # dilewati dan AGP membuat kunci baru di folder lain tiap job. Dua variabel ini
+          # mengarahkan pencarian ke tempat yang sama dengan berkas yang baru ditulis;
+          # ANDROID_SDK_HOME disetel senilai sama supaya AndroidLocation tidak menolak
+          # dua nilai yang berbeda.
+          echo "ANDROID_PREFS_ROOT=$HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_HOME=$HOME" >> "$GITHUB_ENV"
       # ROT <-- kunci debug tetap supaya APK debug CI bisa jadi update
 
       - name: Debug APK (arm64-v8a)
