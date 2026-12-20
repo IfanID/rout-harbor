@@ -1615,13 +1615,7 @@ pub fn links_in(text: &str) -> Vec<String> {
     // ROT -->
     // content:// ikut diterima: berkas yang diserahkan aplikasi lain (Rout Gram) datang sebagai
     // alamat penuh di sini, bukan sebagai berkas yang disalin dulu.
-    const SCHEMES: [&str; 5] = [
-        "http://",
-        "https://",
-        "ftp://",
-        "magnet:?",
-        "content://",
-    ];
+    const SCHEMES: [&str; 5] = ["http://", "https://", "ftp://", "magnet:?", "content://"];
     // ROT <--
     let mut out: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
@@ -2815,7 +2809,9 @@ mod tests {
     #[test]
     fn a_handed_file_is_found_as_a_content_address() {
         assert_eq!(
-            links_in("Ambil ini: content://com.rout.gram.streaming/105.mkv?account=1&size=1845493760&name=105.mkv, lalu."),
+            links_in(
+                "Ambil ini: content://com.rout.gram.streaming/105.mkv?account=1&size=1845493760&name=105.mkv, lalu."
+            ),
             ["content://com.rout.gram.streaming/105.mkv?account=1&size=1845493760&name=105.mkv"]
         );
     }

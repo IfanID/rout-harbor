@@ -42,6 +42,13 @@ const BATCH: usize = 256 * 1024;
 /// Bytes read from a `content://` descriptor in one go (`Body::Content`): one batch, so a read
 /// of the phone's provider fills exactly what the disk is handed next.
 const CONTENT_CHUNK: u64 = BATCH as u64;
+/// A `content://` read that comes back empty is not proof of the file's end (`read_at`): the
+/// provider's kernel answer can truncate the file on a short reply, after which that descriptor
+/// reads nothing. This many fresh descriptors are tried before the download gives up on it, with
+/// this much between them, so a provider that is merely late still hands the bytes over.
+const CONTENT_STALL_TRIES: u32 = 3;
+/// See [`CONTENT_STALL_TRIES`].
+const CONTENT_STALL_WAIT: Duration = Duration::from_millis(200);
 // ROT <--
 /// Written batches a connection keeps for the next ones rather than freeing them and asking
 /// the allocator again (`Writer::spare`): one write's worth.
@@ -331,7 +338,9 @@ pub enum Proxy {
 pub fn supported(url: &Url) -> bool {
     // ROT -->
     // content:// (kiriman Rout Gram) diunduh lewat deskriptor penyedia isi Android.
-    matches!(url.scheme(), "http" | "https") || crate::ftp::is_ftp(url) || crate::content::is_content(url)
+    matches!(url.scheme(), "http" | "https")
+        || crate::ftp::is_ftp(url)
+        || crate::content::is_content(url)
     // ROT <--
 }
 
@@ -2617,16 +2626,66 @@ pub(crate) enum Body {
     // ROT -->
     /// A piece of a `content://` file (`crate::content`): `left` bytes from `at`, off a
     /// descriptor of the phone's content provider, as a ranged HTTP answer is. The descriptor
-    /// is read on the blocking pool (`read_at`), where a file's reads belong.
+    /// is read on the blocking pool (`read_at`), where a file's reads belong. The source is
+    /// kept beside it so a descriptor whose provider truncated it can be replaced by a fresh
+    /// one (see `chunk`).
     Content {
-        file: Arc<File>,
+        /// The provider this piece comes from, for a new descriptor when the current one
+        /// stops answering.
+        source: Arc<dyn crate::content::Source>,
         /// Where the next byte comes from.
+        file: Arc<File>,
+        /// Where that byte is.
         at: u64,
         /// How many of them are still to come (the range asked of it).
         left: u64,
     },
     // ROT <--
 }
+
+// ROT -->
+/// Reads `want` bytes of a `content://` piece from `from`, on the blocking pool (`read_at`),
+/// where a file's reads belong. A read that comes back empty mid-piece is not proof of its end:
+/// the provider's kernel answer truncates the file on a short reply, after which that descriptor
+/// answers nothing. So a fresh one is opened from `source` and tried again, up to
+/// [`CONTENT_STALL_TRIES`] times; the error then names the offset, so a stall shows where it
+/// happened.
+async fn content_piece(
+    source: &Arc<dyn crate::content::Source>,
+    file: &mut Arc<File>,
+    from: u64,
+    want: usize,
+) -> Result<Vec<u8>, Error> {
+    let mut open = file.clone();
+    let mut tries = 0u32;
+    loop {
+        let read = tokio::task::spawn_blocking({
+            let open = open.clone();
+            move || read_at(&open, from, want)
+        })
+        .await
+        .expect("reader panicked");
+        match read {
+            Ok(buf) => {
+                *file = open;
+                return Ok(buf);
+            }
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && tries < CONTENT_STALL_TRIES => {
+                tries += 1;
+                open = Arc::new(source.open()?);
+                tokio::time::sleep(CONTENT_STALL_WAIT).await;
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("content:// read at offset {from} stayed empty after {tries} fresh reads ({e})"),
+                )
+                .into());
+            }
+        }
+    }
+}
+// ROT <--
 
 impl Body {
     /// The next bytes; None at the end.
@@ -2646,20 +2705,22 @@ impl Body {
                 None => Box::pin(rest.chunk()).await,
             },
             // ROT -->
-            Body::Content { file, at, left } => {
+            Body::Content {
+                source,
+                file,
+                at,
+                left,
+            } => {
                 if *left == 0 {
                     return Ok(None);
                 }
                 let want = CONTENT_CHUNK.min(*left) as usize;
-                let (file, from) = (file.clone(), *at);
-                let buf = tokio::task::spawn_blocking(move || read_at(&file, from, want))
-                    .await
-                    .expect("reader panicked")?;
+                let from = *at;
+                let buf = content_piece(source, file, from, want).await?;
                 *at += buf.len() as u64;
                 *left -= buf.len() as u64;
                 Ok(Some(bytes::Bytes::from(buf)))
-            }
-            // ROT <--
+            } // ROT <--
         }
     }
 
@@ -2714,8 +2775,7 @@ impl Body {
             Body::Prefixed(_, rest) => Box::pin(rest.done(at_end)).await,
             // ROT -->
             // Tidak ada koneksi yang dikembalikan: deskriptornya tertutup bersama isinya.
-            Body::Content { .. } => {}
-            // ROT <--
+            Body::Content { .. } => {} // ROT <--
         }
     }
 }
@@ -7543,6 +7603,7 @@ async fn request(ctx: &Ctx, target: &Target, from: u64, to: u64) -> Result<Body,
         // Setiap koneksi membuka deskriptornya sendiri dan membaca bagiannya: tidak ada server
         // yang diminta, jadi pemeriksaan di bawah (Rentang, validators, halaman) tidak berlaku.
         return Ok(Body::Content {
+            source: source.clone(),
             file: Arc::new(source.open().map_err(Error::from)?),
             at: from,
             left: to - from,
