@@ -399,6 +399,86 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # ROT -->
+  # Job tambahan Rout: APK debug arm64-v8a supaya bisa dipasang di HP arm64.
+  # Job `apk` di atas hanya membangun x86_64 untuk emulator CI, hasilnya tidak bisa
+  # dipasang di HP ini. Langkah-langkah di bawah meniru job `apk` (edisi full) dengan
+  # ABI arm64-v8a; edisi full dipakai karena itu edisi yang dipasang di HP.
+  apk-arm64:
+    name: Debug APK (full, arm64-v8a)
+    needs: plan
+    if: needs.plan.outputs.android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Rust for Android
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version 4.1.2 --locked
+
+      - name: NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      # ffmpeg MDM untuk ABI HP, di-cache per ABI; dibangun di runner kalau recipe berubah.
+      - uses: ./.github/actions/ffmpeg-android
+        with:
+          abis: arm64-v8a
+
+      # CMake dan libclang untuk BoringSSL, sama seperti job apk di atas.
+      - name: Linux packages
+        timeout-minutes: 20
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' | sudo tee /etc/apt/apt.conf.d/80-mdm-ci >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y cmake libclang-dev
+
+      - id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: android-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-cargo-
+
+      - name: Debug APK (arm64-v8a)
+        run: gradle -p android assembleFullDebug -Pmdm.abis=arm64-v8a -Pmdm.cargoProfile=android-ci --no-daemon
+
+      # Isi APK diperiksa sama seperti job apk, tapi untuk lib/arm64-v8a.
+      - name: APK's contents (arm64-v8a)
+        run: |
+          apk=android/app/build/outputs/apk/full/debug/app-full-debug.apk
+          ls -l "$apk"
+          unzip -l "$apk" | grep -E 'lib/|AndroidManifest' | sort -k4
+          unzip -l "$apk" | grep -q "/libmdm.so" || { echo "$apk lacks libmdm.so" >&2; exit 1; }
+          for f in lib/arm64-v8a/libffmpeg.so lib/arm64-v8a/libffprobe.so lib/arm64-v8a/libavcodec.so \
+                   lib/arm64-v8a/libavformat.so assets/licenses/ffmpeg/LICENSE-ffmpeg.txt; do
+            unzip -l "$apk" | grep -q " $f\$" || { echo "$apk lacks $f" >&2; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-debug-apk-arm64-v8a
+          path: android/app/build/outputs/apk/full/debug/app-full-debug.apk
+          if-no-files-found: error
+  # ROT <-- job APK arm64-v8a untuk HP
+
   # The smoke test (tools/android/smoke.sh) on Android 14 (API 34) and on Android 16 (API 36, what
   # Google Play's new apps target: its MediaProvider and its relaunches differ from Android 14's,
   # and a phone's first start of the app is often there), side by side, each in its own emulator
