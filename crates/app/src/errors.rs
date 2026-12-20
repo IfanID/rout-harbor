@@ -100,6 +100,14 @@ pub fn describe(e: &Error) -> String {
         ),
         Error::Refused(r) => refusal(r),
         Error::Zip(p) => zip_problem(p),
+        // ROT -->
+        // Alasan dari penyedia isi Android (content:// yang diserahkan aplikasi lain): alamatnya
+        // tidak dilayani lagi (izinnya ditarik, aplikasinya hilang, berkasnya pindah).
+        Error::Content(why) => fmt(
+            t("the file another app handed over isn't available ({detail})"),
+            &[("detail", &ltr(why))],
+        ),
+        // ROT <--
         Error::NoCertificates => {
             // i18n: a download's error on a computer (a minimal Linux) without the certificates that secure connections check servers with; "ca-certificates" is the package's name, left as is
             t("this computer has no certificates to check the server with: install the ca-certificates package, then try again").to_owned()

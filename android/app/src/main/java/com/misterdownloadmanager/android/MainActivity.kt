@@ -442,6 +442,28 @@ class MainActivity : GameActivity() {
             Browser.open(this, intent.dataString, Motion.PUSH)
             return
         }
+        // ROT -->
+        // Berkas yang diserahkan aplikasi lain sebagai content:// dengan tipe bukan .torrent
+        // (Rout Gram mengirim berkas Telegramnya begini): byte-nya dibaca langsung dari
+        // penyedianya, jadi alamatnya diteruskan apa adanya, bukan disalin ke cache dulu.
+        val handed = intent?.let { i ->
+            i.data?.takeIf {
+                i.action == Intent.ACTION_VIEW && it.scheme == "content" &&
+                    i.type?.substringBefore(';')?.trim()?.equals("application/x-bittorrent", true) != true
+            }
+        }
+        if (handed != null) {
+            // Izin bacanya dipersistensi: unduhan yang berjalan setelah Rout-Harbor dimulai
+            // ulang tetap bisa membaca byte-nya.
+            try {
+                contentResolver.takePersistableUriPermission(handed, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (e: SecurityException) {
+                Log.w("mdm", "content: read grant not persistable", e)
+            }
+            nativeLinks(handed.toString())
+            return
+        }
+        // ROT <--
         val file = when (intent?.action) {
             // A content: address only (the manifest takes no file: one, another app's path).
             Intent.ACTION_VIEW -> intent.data?.takeIf { it.scheme == "content" }

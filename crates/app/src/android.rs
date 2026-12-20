@@ -478,6 +478,59 @@ impl mdm_engine::docs::Folders for DocFolders {
     }
 }
 
+// ROT -->
+/// The engine's way to a file another app handed over as a `content://` address
+/// ([`mdm_engine::content`]): only its provider can read it, so its name and size are asked of
+/// the provider ([`Host::doc`] `stat`, `ContentSources.kt`) and every connection gets a
+/// descriptor of its own for its part (`Host::doc_file` `open`). Rout Gram sends a Telegram file
+/// this way: its bytes come over MTProto as Rout-Harbor reads them, nothing is downloaded twice.
+struct ContentSource {
+    url: String,
+    name: String,
+    size: u64,
+}
+
+impl mdm_engine::content::Source for ContentSource {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn open(&self) -> std::io::Result<std::fs::File> {
+        let host = host().ok_or_else(|| std::io::Error::other("no Android host"))?;
+        host.doc_file("open", &self.url, false)
+            .map_err(doc_error)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+    }
+    /// Diamkan bila penyedianya tidak menjawab: unduhannya sendiri tetap berjalan, dan yang
+    /// paling buruk adalah salinan cache sisi pengirim tertinggal.
+    fn said(&self, what: mdm_engine::content::Say) {
+        let Some(host) = host() else { return };
+        if let Err(e) = host.doc("say", &self.url, Some(what.word())) {
+            tracing::warn!("content: the provider wasn't told {what:?}: {e}");
+        }
+    }
+}
+
+/// [`mdm_engine::content::Opener`]: what is at a `content://` address, as its provider says it
+/// (`<size>:<name>`, `ContentSources.kt`). An address whose app took its grant back, or that is
+/// gone, comes back as the reason: nothing here asks a server, so the download says so instead.
+fn content_opener(url: &str) -> Result<std::sync::Arc<dyn mdm_engine::content::Source>, String> {
+    let host = host().ok_or("no Android host")?;
+    let stat = host
+        .doc("stat", url, None)?
+        .ok_or("nothing is at that address any more")?;
+    let (size, name) = stat.split_once(':').ok_or("unexpected answer")?;
+    let size: u64 = size.parse().map_err(|_| "unexpected size answer")?;
+    Ok(std::sync::Arc::new(ContentSource {
+        url: url.to_owned(),
+        name: name.to_owned(),
+        size,
+    }))
+}
+// ROT <--
+
 /// [`Host::browser`], for [`crate::phonebrowser`].
 pub fn browser_call(op: &str, a: Option<&str>, b: Option<&str>) -> Result<Option<String>, String> {
     host().ok_or("no host")?.browser(op, a, b)
@@ -997,6 +1050,10 @@ fn open_list(data: &std::path::Path, what: &str) -> crate::store::Loaded {
     let states_kept = mdm_engine::state::keep_states_in(states.clone());
     // Folders picked on a removable drive, written through their grants (#3243).
     mdm_engine::docs::set(Box::new(DocFolders));
+    // ROT -->
+    // Berkas content:// yang diserahkan aplikasi lain (Rout Gram) dibaca lewat penyedianya.
+    mdm_engine::content::set(Box::new(|url: &str| content_opener(url)));
+    // ROT <--
     let mut loaded = crate::store::load();
     // An earlier build kept them beside the files: those of unfinished downloads move in once,
     // so the downloads go on from where they were.
@@ -1555,7 +1612,17 @@ fn hand(cmd: mdm_ipc::Command) {
 /// The links in `text`, as a page's shared text has them ("Look at this: https://…"): web, FTP
 /// and magnet addresses, in order, without the punctuation a sentence puts after them.
 pub fn links_in(text: &str) -> Vec<String> {
-    const SCHEMES: [&str; 4] = ["http://", "https://", "ftp://", "magnet:?"];
+    // ROT -->
+    // content:// ikut diterima: berkas yang diserahkan aplikasi lain (Rout Gram) datang sebagai
+    // alamat penuh di sini, bukan sebagai berkas yang disalin dulu.
+    const SCHEMES: [&str; 5] = [
+        "http://",
+        "https://",
+        "ftp://",
+        "magnet:?",
+        "content://",
+    ];
+    // ROT <--
     let mut out: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         let word = word.trim_start_matches(['(', '<', '"', '\'']);
@@ -2740,6 +2807,19 @@ mod tests {
             ["HTTPS://Example.com/x", "https://Example.com/x"]
         );
     }
+
+    // ROT -->
+    /// Berkas yang diserahkan aplikasi lain (Rout Gram) datang sebagai alamat `content://`
+    /// penuh: ikut ditemukan seperti tautan biasa, dan tanda baca kalimat di belakangnya
+    /// tidak ikut.
+    #[test]
+    fn a_handed_file_is_found_as_a_content_address() {
+        assert_eq!(
+            links_in("Ambil ini: content://com.rout.gram.streaming/105.mkv?account=1&size=1845493760&name=105.mkv, lalu."),
+            ["content://com.rout.gram.streaming/105.mkv?account=1&size=1845493760&name=105.mkv"]
+        );
+    }
+    // ROT <--
 
     /// The soft keyboard's text, frame to frame: typed on, corrected, replaced.
     #[test]

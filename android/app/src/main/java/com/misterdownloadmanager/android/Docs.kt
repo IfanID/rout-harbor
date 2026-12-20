@@ -149,7 +149,14 @@ object Docs {
      * `err:<why>` for the rest.
      */
     fun call(context: Context, op: String, path: String, arg: String?): String = try {
-        if (op == "covers") {
+        // ROT -->
+        // Alamat content:// (kiriman Rout Gram) bukan berkas di dalam folder yang dipilih,
+        // melainkan berkas utuh yang diserahkan aplikasi lain: penyedianya yang menjawab nama,
+        // ukuran, dan deskriptor bacanya. Cabang ini ditambahkan mendahului cabang folder.
+        if (path.startsWith("content://")) {
+            ContentSources.call(context, op, Uri.parse(path), arg)
+        } else if (op == "covers") {
+        // ROT <--
             "ok:" + if (documentId(path) != null && treeFor(context, path) != null) "1" else "0"
         } else {
             val uri = uriFor(context, path) ?: throw SecurityException("no access")

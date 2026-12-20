@@ -38,6 +38,11 @@ use crate::state::{ResumeState, Validators, state_path};
 /// exactly this capacity, filled and never grown (`Writer::push`): what a connection holds in
 /// memory is what it counts (`Writer::in_memory`).
 const BATCH: usize = 256 * 1024;
+// ROT -->
+/// Bytes read from a `content://` descriptor in one go (`Body::Content`): one batch, so a read
+/// of the phone's provider fills exactly what the disk is handed next.
+const CONTENT_CHUNK: u64 = BATCH as u64;
+// ROT <--
 /// Written batches a connection keeps for the next ones rather than freeing them and asking
 /// the allocator again (`Writer::spare`): one write's worth.
 const SPARE_MAX: usize = WRITE_MAX / BATCH;
@@ -324,7 +329,10 @@ pub enum Proxy {
 /// Whether the engine can download `url`: http, https, ftp, ftps (implicit TLS) and ftpes
 /// (explicit TLS). Magnet links are the torrent engine's.
 pub fn supported(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https") || crate::ftp::is_ftp(url)
+    // ROT -->
+    // content:// (kiriman Rout Gram) diunduh lewat deskriptor penyedia isi Android.
+    matches!(url.scheme(), "http" | "https") || crate::ftp::is_ftp(url) || crate::content::is_content(url)
+    // ROT <--
 }
 
 impl Default for Options {
@@ -558,6 +566,13 @@ pub enum Error {
     /// Files can't be taken out of a ZIP on its server (#1775, `remotezip`): why.
     #[error("{0}")]
     Zip(crate::remotezip::Problem),
+    /// A `content://` address the phone no longer serves (the app that sent it took its
+    /// permission back, went away, or moved the file): nothing here asks a server, so retrying
+    /// won't help until the address comes again.
+    // ROT -->
+    #[error("{0}")]
+    Content(String),
+    // ROT <--
     #[error("{}", crate::tls::NO_ROOTS)]
     NoCertificates,
     /// The server's certificate was refused (expired, not trusted, for another name): what a
@@ -1565,6 +1580,24 @@ async fn probe_kept_with(
             validators,
         ));
     }
+    // ROT -->
+    // content:// (kiriman Rout Gram): nama dan ukurannya dari penyedia isi Android, tanpa
+    // jaringan sama sekali, jadi tidak ada yang perlu dijaga (validators) untuk melanjutkannya.
+    if crate::content::is_content(&url) {
+        let source = content_source(&url)?;
+        return Ok((
+            ProbeInfo {
+                file_name: source.name().to_owned(),
+                final_url: url,
+                size: Some(source.size()),
+                server: None,
+                web_page: false,
+            },
+            None,
+            Validators::default(),
+        ));
+    }
+    // ROT <--
     // A cookie jar of its own (#1540), which the download takes on with the kept answer.
     let opts = &opts.with_jar();
     let as_get = AsGet::default();
@@ -1950,11 +1983,15 @@ impl Download {
             let body = async move {
                 after_clearing(req.dest.folder(), &cancel).await?;
                 after_settling(&req.dest, &cancel).await?;
-                if crate::ftp::is_ftp(&req.url) {
+                // ROT -->
+                if crate::content::is_content(&req.url) {
+                    run_fresh_content(req, opts, sh, cancel).await
+                } else if crate::ftp::is_ftp(&req.url) {
                     run_fresh_ftp(req, opts, sh, cancel).await
                 } else {
                     run_fresh(req, opts, sh, cancel, kept).await
                 }
+                // ROT <--
             };
             run(body, shared)
         })
@@ -2031,11 +2068,15 @@ impl Download {
                         if folder {
                             sh.view.lock().unwrap().downloaded = 0;
                         }
-                        if crate::ftp::is_ftp(&req.url) {
+                        // ROT -->
+                        if crate::content::is_content(&req.url) {
+                            run_fresh_content(req, opts, sh, cancel).await
+                        } else if crate::ftp::is_ftp(&req.url) {
                             run_fresh_ftp(req, opts, sh, cancel).await
                         } else {
                             run_fresh(req, opts, sh, cancel, kept).await
                         }
+                        // ROT <--
                     }
                 }
             };
@@ -2078,7 +2119,12 @@ impl Download {
                         sh.event("Continuing the download this name was left by");
                         run_resume(*saved, state_file, req.headers, opts, sh, cancel).await
                     }
+                    // ROT -->
+                    _ if crate::content::is_content(&req.url) => {
+                        run_fresh_content(req, opts, sh, cancel).await
+                    }
                     _ if crate::ftp::is_ftp(&req.url) => run_fresh_ftp(req, opts, sh, cancel).await,
+                    // ROT <--
                     _ => run_fresh(req, opts, sh, cancel, kept).await,
                 }
             };
@@ -2540,6 +2586,11 @@ struct Ctx {
     never_page: bool,
     /// An FTP download's server and its idle sessions (else HTTP through `client`).
     ftp: Option<Arc<crate::ftp::Site>>,
+    // ROT -->
+    /// A `content://` download's source (`crate::content`): every connection reads its part off
+    /// a descriptor of the phone's content provider, so nothing below asks a server.
+    content: Option<Arc<dyn crate::content::Source>>,
+    // ROT <--
     /// The browser-like connection every request goes through instead of `client`, when only it
     /// got past the site's bot check (#668).
     browser: Option<Arc<crate::browserlike::Browser>>,
@@ -2563,6 +2614,18 @@ pub(crate) enum Body {
     /// A body whose first bytes were read already (to know the file's type, #800): they come
     /// first, then the rest.
     Prefixed(Option<bytes::Bytes>, Box<Body>),
+    // ROT -->
+    /// A piece of a `content://` file (`crate::content`): `left` bytes from `at`, off a
+    /// descriptor of the phone's content provider, as a ranged HTTP answer is. The descriptor
+    /// is read on the blocking pool (`read_at`), where a file's reads belong.
+    Content {
+        file: Arc<File>,
+        /// Where the next byte comes from.
+        at: u64,
+        /// How many of them are still to come (the range asked of it).
+        left: u64,
+    },
+    // ROT <--
 }
 
 impl Body {
@@ -2582,6 +2645,21 @@ impl Body {
                 Some(b) => Ok(Some(b)),
                 None => Box::pin(rest.chunk()).await,
             },
+            // ROT -->
+            Body::Content { file, at, left } => {
+                if *left == 0 {
+                    return Ok(None);
+                }
+                let want = CONTENT_CHUNK.min(*left) as usize;
+                let (file, from) = (file.clone(), *at);
+                let buf = tokio::task::spawn_blocking(move || read_at(&file, from, want))
+                    .await
+                    .expect("reader panicked")?;
+                *at += buf.len() as u64;
+                *left -= buf.len() as u64;
+                Ok(Some(bytes::Bytes::from(buf)))
+            }
+            // ROT <--
         }
     }
 
@@ -2597,6 +2675,10 @@ impl Body {
                 .len()
                 .map(|n| n.saturating_add(first.as_ref().map_or(0, |b| b.len() as u64))),
             Body::Prefixed(_, rest) => rest.len(),
+            // ROT -->
+            // Yang tersisa dari bagiannya, seperti jawaban HTTP yang memakan Content-Length-nya.
+            Body::Content { left, .. } => Some(*left),
+            // ROT <--
         }
     }
 
@@ -2607,6 +2689,9 @@ impl Body {
             Body::Http(_) => true,
             Body::Ftp(_) | Body::Browser(_) => false,
             Body::Prefixed(_, rest) => rest.counts_down(),
+            // ROT -->
+            Body::Content { .. } => true,
+            // ROT <--
         }
     }
 
@@ -2627,6 +2712,10 @@ impl Body {
                 }
             }
             Body::Prefixed(_, rest) => Box::pin(rest.done(at_end)).await,
+            // ROT -->
+            // Tidak ada koneksi yang dikembalikan: deskriptornya tertutup bersama isinya.
+            Body::Content { .. } => {}
+            // ROT <--
         }
     }
 }
@@ -3754,6 +3843,9 @@ async fn run_fresh(
             never_page,
             ftp: None,
             browser: browser.clone(),
+            // ROT -->
+            content: None,
+            // ROT <--
             answer_time_unknown: AtomicBool::new(false),
             probe_answered: Some(probe_answered),
         });
@@ -4051,6 +4143,9 @@ async fn run_fresh_ftp(
             never_page: false,
             ftp: Some(site.clone()),
             browser: None,
+            // ROT -->
+            content: None,
+            // ROT <--
             answer_time_unknown: AtomicBool::new(false),
             probe_answered: Some(probe_answered),
         });
@@ -4073,6 +4168,242 @@ async fn run_fresh_ftp(
     finish(shared, file, &dest, size, stamp, replace, opts.keep_state)
 }
 
+// ROT -->
+/// Sumber `content://` dari sisi Android, atau alasan alamatnya tidak bisa dibaca.
+fn content_source(url: &Url) -> Result<Arc<dyn crate::content::Source>, Error> {
+    match crate::content::source(url) {
+        Some(Ok(source)) => Ok(source),
+        Some(Err(why)) => Err(Error::Content(why)),
+        None => Err(Error::Content("not a content:// address".into())),
+    }
+}
+
+/// A new `content://` download (crates/engine/src/content.rs): the provider gives the file's
+/// name and size, and a connection reads its part off a descriptor of its own. No server is
+/// asked, so there is no probe to wait for and no validators to keep.
+async fn run_fresh_content(
+    req: Request,
+    opts: Options,
+    shared: Arc<Shared>,
+    cancel: CancellationToken,
+) -> Result<Outcome, Error> {
+    // Penyedia isi Android (Rout Gram) melayani setiap pembacaan pada satu thread dan menunggu
+    // byte di sana, jadi koneksi kedua dan seterusnya hanya mengantre di belakang yang sedang
+    // menunggu: satu koneksi sudah secepat yang bisa disalurkan.
+    let opts = Options {
+        max_connections: 1,
+        ..opts
+    };
+    shared.limiter.set(opts.speed_limit);
+    let (shared, cancel) = (&shared, &cancel);
+    let source = content_source(&req.url)?;
+    let size = source.size();
+    shared.event(format!(
+        "From the phone's content providers: {} ({})",
+        source.name(),
+        disk::human(size)
+    ));
+    let (dest, _held, file) =
+        open_destination(&req.dest, Some(size), &opts, || source.name().to_owned()).await?;
+    // Rentang tetap diumumkan: deskriptornya bisa dibaca di mana saja (`pread`), jadi unduhan
+    // yang terputus melanjutkan dari bagian mana pun, bukan dari awal.
+    downloading(shared, &dest, Some(size), RANGES_YES);
+    let file = Arc::new(file);
+    let mut planner = Planner::new(size, opts.min_split);
+    // Tidak ada jawaban pertama yang bisa diukur: jarak preempt tetap di lantainya.
+    planner.set_preempt_after(PREEMPT_MIN);
+    planner.set_sequential(shared.sequential.load(Ordering::Relaxed));
+    *shared.planner.lock().unwrap() = Some(planner);
+    let mut saved = ResumeState::new(
+        req.url.clone(),
+        req.url.clone(),
+        dest.clone(),
+        size,
+        Validators::default(),
+    );
+    saved.checksum = opts.checksum.clone();
+    let ctx = Arc::new(Ctx {
+        // Tidak ada permintaan HTTP di jalur ini; kliennya dibangun hanya karena bentuk `Ctx`
+        // memintanya (dan tidak pernah dipakai untuk membaca).
+        client: client(&opts, &req.url, &AsGet::default(), &Default::default())?,
+        validators: Mutex::new(Validators::default()),
+        target: Mutex::new(Target {
+            url: req.url.clone(),
+            headers: HeaderMap::new(),
+            post: None,
+            generation: 0,
+            mirror: None,
+        }),
+        origin: None,
+        refreshed: Default::default(),
+        answered: Default::default(),
+        size,
+        file: file.clone(),
+        opts: opts.clone(),
+        shared: shared.clone(),
+        cancel: cancel.child_token(),
+        stop: cancel.clone(),
+        ranges: AtomicU8::new(RANGES_YES),
+        advertised: true,
+        wait_for_ranges: false,
+        range_answered: Default::default(),
+        digest_learned: Default::default(),
+        vetting: Default::default(),
+        as_get: AsGet::default(),
+        web_page_ok: true,
+        never_page: false,
+        ftp: None,
+        content: Some(source.clone()),
+        browser: None,
+        answer_time_unknown: AtomicBool::new(false),
+        probe_answered: None,
+    });
+    // ROT -->
+    // Unduhannya mulai: sisi sana (Rout Gram) boleh mengirim byte.
+    source.said(crate::content::Say::Resume);
+    // Dijeda: penyedianya berhenti mengirim byte sampai unduhannya lanjut.
+    if let Err(e) = segmented(ctx, saved, None).await {
+        // Pause dan stop sama-sama sampai di sini sebagai Cancelled; sisi sana memperlakukan
+        // keduanya sebagai berhenti sementara, dan unduhan yang lanjut mengabari resume lagi.
+        if matches!(e, Error::Cancelled) {
+            source.said(crate::content::Say::Pause);
+        }
+        return Err(e);
+    }
+    // ROT <--
+    verify_part(shared, &dest, opts.checksum.as_ref()).await?;
+    let replace = replaces(&req.dest, &opts);
+    // ROT -->
+    let outcome = finish(shared, file, &dest, size, None, replace, opts.keep_state)?;
+    // Selesai: salinan yang disiapkan sisi sana (prefetch Rout Gram) tidak dipakai lagi.
+    source.said(crate::content::Say::Completed);
+    Ok(outcome)
+    // ROT <--
+}
+
+/// A `content://` download going on from the bytes already on disk ([`run_resume`]'s own path
+/// for it): the provider is asked nothing but the file's size, which must still be the one the
+/// part file was made with; the connections read on as a fresh one does.
+async fn run_resume_content(
+    saved: ResumeState,
+    state_file: PathBuf,
+    opts: Options,
+    shared: Arc<Shared>,
+    cancel: CancellationToken,
+) -> Result<Outcome, Error> {
+    // Seperti unduhan content:// yang baru: penyedianya melayani pembacaan pada satu thread,
+    // jadi satu koneksi saja (lihat [`run_fresh_content`]).
+    let opts = Options {
+        max_connections: 1,
+        ..opts
+    };
+    let bad = |what: &str| Error::BadState(format!("{}: {what}", state_file.display()));
+    if state_file != state_path(&saved.dest) {
+        return Err(bad("does not belong to the file it names"));
+    }
+    // Berkasnya harus masih yang itu: nama dan jalur tidak pernah berubah, ukurannya yang
+    // membuktikan isinya belum diganti.
+    let source = content_source(&saved.url)?;
+    if source.size() != saved.size {
+        return Err(Error::FileChanged);
+    }
+    let _reservation =
+        naming::reserve(&saved.dest).ok_or_else(|| Error::InUse(saved.dest.clone()))?;
+    let part = naming::part_path(&saved.dest);
+    // A crash between the final rename and removing the state file: the download is complete.
+    if !crate::docs::exists(&part) && crate::docs::len(&saved.dest).is_ok_and(|n| n == saved.size) {
+        let _ = std::fs::remove_file(&state_file);
+        shared.set_state(State::Completing);
+        return Ok(Outcome {
+            path: saved.dest.clone(),
+            size: saved.size,
+            checksum_warning: None,
+            size_unchecked: false,
+        });
+    }
+    let file = crate::docs::open_rw(&part).map_err(|e| bad(&format!("part file: {e}")))?;
+    if file.metadata()?.len() != saved.size {
+        return Err(bad("part file has the wrong size"));
+    }
+    shared.event(format!(
+        "Resuming: {} of {} from the phone's content providers",
+        disk::human(saved.downloaded()),
+        disk::human(saved.size),
+    ));
+    let mut planner = Planner::resume(saved.size, opts.min_split, &saved.segments)
+        .map_err(|_| bad("segments do not cover the file"))?;
+    planner.set_preempt_after(PREEMPT_MIN);
+    planner.set_sequential(shared.sequential.load(Ordering::Relaxed));
+    *shared.planner.lock().unwrap() = Some(planner);
+    {
+        let mut v = shared.view.lock().unwrap();
+        v.state = State::Downloading;
+        v.file = Some(saved.dest.clone());
+        v.size = Some(saved.size);
+        v.resumable = Some(true);
+    }
+    let file = Arc::new(file);
+    let (dest, size) = (saved.dest.clone(), saved.size);
+    let checksum = opts.checksum.clone().or_else(|| saved.checksum.clone());
+    let replace = opts.replace_existing;
+    // ROT -->
+    let keep = opts.keep_state;
+    // ROT <--
+    let ctx = Arc::new(Ctx {
+        client: client(&opts, &saved.url, &AsGet::default(), &Default::default())?,
+        validators: Mutex::new(Validators::default()),
+        target: Mutex::new(Target {
+            url: saved.url.clone(),
+            headers: HeaderMap::new(),
+            post: None,
+            generation: 0,
+            mirror: None,
+        }),
+        origin: None,
+        refreshed: Default::default(),
+        answered: Default::default(),
+        size,
+        file: file.clone(),
+        opts,
+        shared: shared.clone(),
+        cancel: cancel.child_token(),
+        stop: cancel.clone(),
+        ranges: AtomicU8::new(RANGES_YES),
+        advertised: true,
+        wait_for_ranges: false,
+        range_answered: Default::default(),
+        digest_learned: Default::default(),
+        vetting: Default::default(),
+        as_get: AsGet::default(),
+        web_page_ok: true,
+        never_page: false,
+        ftp: None,
+        content: Some(source.clone()),
+        browser: None,
+        answer_time_unknown: AtomicBool::new(false),
+        probe_answered: None,
+    });
+    // ROT -->
+    // Unduhannya lanjut: sisi sana (Rout Gram) boleh mengirim byte; dijeda berarti sebaliknya.
+    source.said(crate::content::Say::Resume);
+    if let Err(e) = segmented(ctx, saved, None).await {
+        // Pause dan stop sama-sama sampai di sini sebagai Cancelled; sisi sana memperlakukan
+        // keduanya sebagai berhenti sementara, dan unduhan yang lanjut mengabari resume lagi.
+        if matches!(e, Error::Cancelled) {
+            source.said(crate::content::Say::Pause);
+        }
+        return Err(e);
+    }
+    // ROT <--
+    verify_part(&shared, &dest, checksum.as_ref()).await?;
+    // ROT -->
+    let outcome = finish(&shared, file, &dest, size, None, replace, keep)?;
+    source.said(crate::content::Say::Completed);
+    Ok(outcome)
+    // ROT <--
+}
+// ROT <--
+
 async fn run_resume(
     saved: ResumeState,
     state_file: PathBuf,
@@ -4081,6 +4412,13 @@ async fn run_resume(
     shared: Arc<Shared>,
     cancel: CancellationToken,
 ) -> Result<Outcome, Error> {
+    // ROT -->
+    // content:// (kiriman Rout Gram) tidak punya server, tautan, atau validators untuk diperiksa:
+    // seluruh alur di bawah ini soal HTTP, jadi jalannya sendiri.
+    if crate::content::is_content(&saved.url) {
+        return run_resume_content(saved, state_file, opts, shared, cancel).await;
+    }
+    // ROT <--
     let mut opts = opts.with_jar();
     if saved.asked_as_mdm
         && let Some(agent) = opts.agent_fallback.take()
@@ -4306,6 +4644,9 @@ async fn run_resume(
         never_page,
         ftp,
         browser,
+        // ROT -->
+        content: None,
+        // ROT <--
         answer_time_unknown: AtomicBool::new(true),
         probe_answered: None,
     });
@@ -7197,6 +7538,17 @@ enum Received {
 /// `GET` bytes `[from, to)`; checks the server returned exactly that range of the same file.
 /// FTP: `REST from` and `RETR`.
 async fn request(ctx: &Ctx, target: &Target, from: u64, to: u64) -> Result<Body, Error> {
+    // ROT -->
+    if let Some(source) = &ctx.content {
+        // Setiap koneksi membuka deskriptornya sendiri dan membaca bagiannya: tidak ada server
+        // yang diminta, jadi pemeriksaan di bawah (Rentang, validators, halaman) tidak berlaku.
+        return Ok(Body::Content {
+            file: Arc::new(source.open().map_err(Error::from)?),
+            at: from,
+            left: to - from,
+        });
+    }
+    // ROT <--
     if let Some(site) = &ctx.ftp {
         return match cancellable(&ctx.cancel, site.open_at(from, Some(ctx.size))).await {
             Ok(t) => {
