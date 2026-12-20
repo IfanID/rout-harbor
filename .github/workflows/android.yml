@@ -333,6 +333,20 @@ jobs:
           bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
           prefix: android-apk/
 
+      # ROT -->
+      # Runner GitHub tidak punya ~/.android/debug.keystore, jadi AGP membuat kunci debug
+      # baru tiap job. APK debug hasil CI karena itu tidak bisa menimpa pemasangan
+      # sebelumnya: Android menuntut tanda tangan yang sama, dan bedanya memaksa
+      # uninstall. Kunci tetap dari secret membuat update menimpa langsung. Ini kunci
+      # debug mesin pengembang, bukan kunci release, jadi catatan di android-release.yml
+      # (tidak ada secret yang memegang kunci signing release) tetap benar.
+      - name: Debug keystore
+        run: |
+          mkdir -p ~/.android
+          echo "${{ secrets.ANDROID_DEBUG_KEYSTORE }}" | base64 -d > ~/.android/debug.keystore
+          keytool -list -keystore ~/.android/debug.keystore -storepass android | grep -q androiddebugkey
+      # ROT <-- kunci debug tetap supaya APK debug CI bisa jadi update
+
       # This job's edition, for the emulator (x86_64), optimised without the release build's
       # whole-program optimisation (the android-ci profile, Cargo.toml).
       - name: Debug APK
@@ -457,8 +471,34 @@ jobs:
           key: android-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: android-cargo-
 
+      # ROT -->
+      # Runner GitHub tidak punya ~/.android/debug.keystore, jadi AGP membuat kunci debug
+      # baru tiap job. APK debug hasil CI karena itu tidak bisa menimpa pemasangan
+      # sebelumnya: Android menuntut tanda tangan yang sama, dan bedanya memaksa
+      # uninstall. Kunci tetap dari secret membuat update menimpa langsung.
+      - name: Debug keystore
+        run: |
+          mkdir -p ~/.android
+          echo "${{ secrets.ANDROID_DEBUG_KEYSTORE }}" | base64 -d > ~/.android/debug.keystore
+          keytool -list -keystore ~/.android/debug.keystore -storepass android | grep -q androiddebugkey
+      # ROT <-- kunci debug tetap supaya APK debug CI bisa jadi update
+
       - name: Debug APK (arm64-v8a)
         run: gradle -p android assembleFullDebug -Pmdm.abis=arm64-v8a -Pmdm.cargoProfile=android-ci --no-daemon
+
+      # ROT -->
+      # Gagal cepat kalau APK-nya ternyata tidak memakai kunci tetap di atas: tanpa ini
+      # bedanya baru terlihat sebagai "harus uninstall" di HP.
+      - name: APK uses the fixed debug key
+        run: |
+          want=$(keytool -list -v -keystore ~/.android/debug.keystore -storepass android \
+            | awk '/SHA256:/{print $2}' | tr -d ':' | tr 'A-Z' 'a-z')
+          apk=android/app/build/outputs/apk/full/debug/app-full-debug.apk
+          signer=$(ls -d "$ANDROID_HOME"/build-tools/* | tail -1)/apksigner
+          got=$("$signer" verify --print-certs "$apk" | awk '/SHA-256 digest/{print $NF}' | head -1)
+          echo "keystore $want, apk $got"
+          test -n "$want" && test "$want" = "$got"
+      # ROT <--
 
       # Isi APK diperiksa sama seperti job apk, tapi untuk lib/arm64-v8a.
       - name: APK's contents (arm64-v8a)
