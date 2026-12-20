@@ -3569,7 +3569,9 @@ impl Parts {
             ui,
             Id::unique("parts-r1"),
             &Row::new(tr("Save to"))
-                .summary("/storage/emulated/0/Download/MisterDownloadManager")
+                // ROT -->
+                .summary("/storage/emulated/0/Download/Rout-Harbor")
+                // ROT <-- path "Save to" mengikuti folder Rout-Harbor
                 .icon(Ico::Folder)
                 .trailing(Trailing::Chevron),
         );

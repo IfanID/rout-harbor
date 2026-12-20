@@ -244,7 +244,9 @@ fn context_folders<'local>(
 fn use_folders(folders: &Folders) {
     mdm_ipc::set_data_dir(folders.data.clone());
     if let Some(public) = &folders.downloads {
-        mdm_app::android::set_downloads_dir(public.join("MisterDownloadManager"));
+        // ROT -->
+        mdm_app::android::set_downloads_dir(public.join("Rout-Harbor"));
+        // ROT <-- folder unduhan jadi Download/Rout-Harbor
     }
     mdm_tools::android::init(&folders.native_lib, &folders.data, &folders.cache);
 }

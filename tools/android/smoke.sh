@@ -58,7 +58,9 @@ FILE_URL="http://10.0.2.2:8090/gen/48M/smoke.bin?rate=256K&max_conns=1"
 # The queue's files: 4 MB at 64 KB/s a connection, several seconds each.
 QUEUE_FILES=5
 # Where the app saves (its category folders, made by the app as a download needs one).
-DL=/sdcard/Download/MisterDownloadManager
+# ROT -->
+DL=/sdcard/Download/Rout-Harbor
+# ROT <-- folder unduhan jadi Download/Rout-Harbor
 
 shot() { adb exec-out screencap -p > "$OUT/$1.png"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }

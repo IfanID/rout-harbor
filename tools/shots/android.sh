@@ -95,7 +95,9 @@ fresh_in() {
   adb shell am force-stop "$PKG" || true
   adb shell pm clear "$PKG" > /dev/null
   # The last language's files, so these keep their names (and the emulator its room).
-  adb shell rm -rf /sdcard/Download/MisterDownloadManager
+  # ROT -->
+  adb shell rm -rf /sdcard/Download/Rout-Harbor
+  # ROT <-- folder unduhan jadi Download/Rout-Harbor
   adb shell pm grant "$PKG" android.permission.POST_NOTIFICATIONS || true
   printf '{"next_id":1,"items":[],"settings":{"language":"%s","language_asked":true,"helpers_asked":true,"extension_never_ask":true,"show_progress":false}}' "$lang" > "$OUT/.seed.json"
   adb push "$OUT/.seed.json" /data/local/tmp/mdm-seed.json > /dev/null
