@@ -25,7 +25,10 @@ for lang in $LANGS; do
 done
 mkdir -p "$OUT"
 
-PKG=com.misterdownloadmanager.android.debug
+# ROT -->
+# Id paket mengikuti rename Rout-Harbor; ACTIVITY/TEST tetap karena namespace Kotlin tidak berubah.
+PKG=com.rout.harbor.dev
+# ROT <-- id paket debug jadi com.rout.harbor.dev
 ACTIVITY=com.misterdownloadmanager.android.MainActivity
 TEST=com.misterdownloadmanager.android.TEST_DOWNLOAD
 LAB=http://10.0.2.2:8090
