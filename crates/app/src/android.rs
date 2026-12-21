@@ -1033,7 +1033,16 @@ fn data_folder() -> Result<std::path::PathBuf, String> {
     let at = data.clone();
     std::panic::set_hook(Box::new(move |info| {
         let bt = std::backtrace::Backtrace::force_capture();
-        let _ = std::fs::write(at.join("crash.log"), format!("{info}\n\n{bt}"));
+        let report = format!("{info}\n\n{bt}");
+        let _ = std::fs::write(at.join("crash.log"), &report);
+        // ROT -->
+        // Salinan ke folder unduhan (Rout-Harbor punya izin di situ; Documents dipakai
+        // Rout Gram dan app ini tak punya "Akses semua berkas"). Tujuannya supaya sebab
+        // panic bisa dibaca dari luar tanpa akses data privat app.
+        if let Some(dir) = downloads_dir() {
+            let _ = std::fs::write(dir.join("rout-harbor-crash.log"), &report);
+        }
+        // ROT <-- salinan laporan crash ke folder unduhan
         default_hook(info);
     }));
     Ok(data)
@@ -1118,6 +1127,9 @@ pub fn run_headless(at: i64, start: i64) -> Result<(), String> {
         return Err("the data folder is in use".into());
     };
     crate::clock::start();
+    // ROT -->
+    heartbeat_begin();
+    // ROT <-- berkas denyut sesi dibuka
     let (tx, commands) = std::sync::mpsc::channel();
     // Nothing to wake: the background runner ticks the app on its own.
     let nothing: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
@@ -1148,6 +1160,9 @@ pub fn run_headless(at: i64, start: i64) -> Result<(), String> {
     background::run(&Arc::downgrade(&app));
     drop(app);
     drop(rt);
+    // ROT -->
+    heartbeat_end();
+    // ROT <-- berkas denyut sesi ditutup
     Ok(())
 }
 
@@ -1174,6 +1189,9 @@ pub fn run(
         return Err(no_start("the data folder is in use"));
     };
     crate::clock::start();
+    // ROT -->
+    heartbeat_begin();
+    // ROT <-- berkas denyut sesi dibuka
     crate::theme::prepare_fonts();
     let (tx, commands) = std::sync::mpsc::channel();
     let window: Arc<OnceLock<egui::Context>> = Default::default();
@@ -1279,6 +1297,9 @@ pub fn run(
     if !asked && let Some(h) = host() {
         h.restart();
     }
+    // ROT -->
+    heartbeat_end();
+    // ROT <-- berkas denyut sesi ditutup
     result
 }
 
@@ -2398,6 +2419,84 @@ pub fn set_downloads_dir(dir: std::path::PathBuf) {
 pub fn downloads_dir() -> Option<std::path::PathBuf> {
     DOWNLOADS.get().cloned()
 }
+
+// ROT -->
+/// Berkas denyut sesi (`Download/Rout-Harbor/rout-harbor.log`): satu-satunya tempat yang bisa
+/// dibaca dari luar untuk membedakan app yang dibunuh sistem dari panic. Berkas lama digeser
+/// saat penuh, seperti log Rout Gram.
+#[cfg(target_os = "android")]
+fn heartbeat_file() -> Option<std::path::PathBuf> {
+    let dir = downloads_dir()?;
+    let file = dir.join("rout-harbor.log");
+    if std::fs::metadata(&file).is_ok_and(|m| m.len() >= 512 * 1024) {
+        let _ = std::fs::rename(&file, dir.join("rout-harbor.old.log"));
+    }
+    Some(file)
+}
+
+/// Satu baris denyut: waktu lokal, label, pid, dan RSS proses dalam kB (`VmRSS` di
+/// `/proc/self/status`). RSS yang terus naik menunjukkan app dekat dibunuh sistem karena
+/// kehabisan memori.
+#[cfg(target_os = "android")]
+fn heartbeat_line(label: &str) {
+    let Some(file) = heartbeat_file() else {
+        return;
+    };
+    let rss = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("VmRSS:"))
+                .map(|v| v.trim().to_owned())
+        })
+        .unwrap_or_else(|| "?".to_owned());
+    let line = format!(
+        "{} {label} pid={} rss={rss} kB\n",
+        crate::clock::now().format("%Y-%m-%d %H:%M:%S"),
+        std::process::id()
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+    {
+        use std::io::Write as _;
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// Denyut tiap menit dari utasnya sendiri, sekali per proses (activity bisa dibuka lagi).
+#[cfg(target_os = "android")]
+fn heartbeat_thread() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    if STARTED.set(()).is_err() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("denyut".into()).spawn(|| {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+            heartbeat_line("denyut");
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("the session heartbeat didn't start: {e}");
+    }
+}
+
+/// Buka sesi denyut: baris mulai dan utas pencatatnya.
+#[cfg(target_os = "android")]
+fn heartbeat_begin() {
+    heartbeat_line("mulai");
+    heartbeat_thread();
+}
+
+/// Tutup sesi denyut. Hanya app yang berakhir wajar sampai ke sini; app yang dibunuh sistem
+/// berhenti mendadak tanpa baris ini.
+#[cfg(target_os = "android")]
+fn heartbeat_end() {
+    heartbeat_line("berhenti");
+}
+// ROT <-- denyut sesi ke berkas terbaca
 
 /// The default browser, for the User-Agent of links added by hand: none known here.
 pub fn default_browser() -> Option<mdm_engine::agent::Found> {
